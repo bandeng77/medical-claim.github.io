@@ -488,7 +488,8 @@ body.role-guest .blister-row{grid-template-columns:1fr}
         <button type="button" id="exportBtn" class="btn btn-soft" aria-haspopup="menu" aria-expanded="false"><span class="spin" aria-hidden="true"></span><i data-i="download"></i><span>Export</span></button>
         <div id="exportMenu" class="export-menu" role="menu">
           <button type="button" role="menuitem" data-export="claims"><i data-i="sheet"></i><span><b>Claim list</b><small>Every claim, all years, as Excel</small></span></button>
-          <button type="button" role="menuitem" data-export="stats"><i data-i="chart"></i><span><b>Statistics</b><small>Departments and employees for the chosen year</small></span></button>
+          <button type="button" role="menuitem" data-export="stats"><i data-i="chart"></i><span><b>Statistics</b><small>All departments and employees for the chosen year</small></span></button>
+          <button type="button" role="menuitem" data-export="full"><i data-i="layers"></i><span><b>Full report</b><small>Every claim plus statistics for every year</small></span></button>
         </div>
       </div>
       <button type="button" id="logoutBtn" class="icon-btn" aria-label="Sign out" title="Sign out"><i data-i="logout"></i></button>
@@ -1439,44 +1440,111 @@ window.MC_THEME = {
     openModal('employeeDetailModal');
   }
 
-  /* ---------- Export (same output as before) ---------- */
+  /* ---------- Export ----------
+     - Every claim, every employee, every department (no top-N cut-off)
+     - Amounts are real numbers formatted as Rupiah, so SUM/filter/pivot work in Excel
+     - "Full report" puts all claims and per-year statistics in one workbook */
+  const RP_FMT = '"Rp "#,##0';
+  const today = () => new Date().toISOString().slice(0, 10);
+  const pct = (a, b) => (b ? Math.round(a / b * 100) : 0);
   function setExportBusy(b) {
     const btn = $('#exportBtn'); if (!btn) return;
     btn.disabled = b; btn.classList.toggle('loading', b);
   }
-  async function exportClaimsList() {
-    if (typeof XLSX === 'undefined') return toast('Excel library did not load. Check your connection and refresh.', 'err');
+  // Build a sheet with a fixed header order, Rupiah number format on money columns, widths and a filter.
+  function makeSheet(rows, headers, moneyCols = []) {
+    const ws = XLSX.utils.json_to_sheet(rows, { header: headers });
+    if (!ws['!ref']) ws['!ref'] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: 0, c: headers.length - 1 } });
+    const range = XLSX.utils.decode_range(ws['!ref']);
+    headers.forEach((h, ci) => {
+      if (!moneyCols.includes(h)) return;
+      for (let r = 1; r <= range.e.r; r++) {
+        const cell = ws[XLSX.utils.encode_cell({ r, c: ci })];
+        if (cell && cell.t === 'n') cell.z = RP_FMT;
+      }
+    });
+    ws['!cols'] = headers.map(h => {
+      let w = h.length;
+      for (const r of rows) { const v = r[h]; const len = moneyCols.includes(h) ? formatRupiah(v).length : String(v ?? '').length; if (len > w) w = len; }
+      return { wch: Math.min(60, w + 2) };
+    });
+    if (rows.length) ws['!autofilter'] = { ref: ws['!ref'] };
+    return ws;
+  }
+  function readyToExport() {
+    if (typeof XLSX === 'undefined') { toast('Excel library did not load. Check your connection and refresh.', 'err'); return false; }
+    if (!gotFirstData) { toast('Claims are still loading. Try again in a moment.', 'info'); return false; }
+    if (!claims.length) { toast('There are no claims to export yet.', 'info'); return false; }
+    return true;
+  }
+  async function runExport(fn) {
+    if (!readyToExport()) return;
     setExportBusy(true);
-    try {
-      const rows = [...claims].sort((a, b) => toInt(a.noUrut) - toInt(b.noUrut)).map(c => ({
-        'Claim No.': c.noUrut || '', 'TALENTA Date': c.tanggalUpload || '', 'Submission Date': c.tanggalPengajuan || '',
-        'Employee Name': c.namaKaryawan || '', 'Relationship': c.hubungan || '', 'Department': c.departemen || '',
-        'Claim Type': c.jenisKlaim || '', 'Claimed Amount': formatRupiah(c.nominalDiajukan || 0), 'Approved Amount': formatRupiah(c.nominalDisetujui || 0),
-        'Receipt Date': c.tanggalPenerimaan || '', 'Notes': c.catatan || '', 'Status': statusOf(c), 'Year': yearOf(c) || ''
-      }));
-      const ws = XLSX.utils.json_to_sheet(rows), wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'Claims');
-      XLSX.writeFile(wb, `Medical_Claims_List_${new Date().toISOString().slice(0, 10)}.xlsx`);
-      toast('Claim list exported');
-    } catch (e) { console.error(e); toast('Export failed: ' + e.message, 'err'); }
+    try { fn(); }
+    catch (e) { console.error(e); toast('Export failed: ' + (e && e.message || e), 'err'); }
     finally { setTimeout(() => setExportBusy(false), 600); }
   }
-  async function exportStatistics() {
-    if (typeof XLSX === 'undefined') return toast('Excel library did not load. Check your connection and refresh.', 'err');
-    setExportBusy(true);
-    try {
-      const st = computeStats(S.statsYear);
-      const deptRows = st.deptList.map(d => ({ 'Department': d.name, 'Total Claims': d.count, 'Total Claimed Amount': formatRupiah(d.claimed), 'Total Approved Amount': formatRupiah(d.approved), 'Average per Claim': formatRupiah(d.count ? Math.round(d.claimed / d.count) : 0), 'Approval Rate (%)': d.claimed ? Math.round(d.approved / d.claimed * 100) : 0 }));
-      const empRows = st.empList.slice(0, 20).map(e => ({ 'Employee': e.name, 'Department': e.department, 'Claim Count': e.count, 'Total Claimed': formatRupiah(e.claimed), 'Total Approved': formatRupiah(e.approved), 'Approval Rate (%)': e.claimed ? Math.round(e.approved / e.claimed * 100) : 0 }));
-      const summary = [{ 'Year': st.year, 'Total Claims': st.rows.length, 'Total Claimed Amount': formatRupiah(st.claimed), 'Total Approved Amount': formatRupiah(st.approved), 'Overall Approval Rate (%)': Math.round(st.rate), 'Number of Departments': st.deptList.length, 'Number of Employees': st.empList.length }];
+
+  const CLAIM_HEAD = ['Claim No.', 'TALENTA Date', 'Submission Date', 'Employee Name', 'Relationship', 'Department', 'Claim Type', 'Claimed Amount', 'Approved Amount', 'Receipt Date', 'Notes', 'Status', 'Year'];
+  const claimRows = () => [...claims].sort((a, b) => toInt(a.noUrut) - toInt(b.noUrut)).map(c => ({
+    'Claim No.': toInt(c.noUrut) || (c.noUrut ?? ''), 'TALENTA Date': c.tanggalUpload || '', 'Submission Date': c.tanggalPengajuan || '',
+    'Employee Name': c.namaKaryawan || '', 'Relationship': c.hubungan || '', 'Department': c.departemen || '',
+    'Claim Type': c.jenisKlaim || '', 'Claimed Amount': toInt(cleanRupiah(c.nominalDiajukan)), 'Approved Amount': toInt(cleanRupiah(c.nominalDisetujui)),
+    'Receipt Date': c.tanggalPenerimaan || '', 'Notes': c.catatan || '', 'Status': statusOf(c), 'Year': yearOf(c) ? +yearOf(c) : ''
+  }));
+  const claimsSheet = () => makeSheet(claimRows(), CLAIM_HEAD, ['Claimed Amount', 'Approved Amount']);
+
+  const SUM_HEAD = ['Year', 'Total Claims', 'Pending', 'Approved', 'Rejected', 'Total Claimed Amount', 'Total Approved Amount', 'Approval Rate (%)', 'Number of Departments', 'Number of Employees'];
+  const DEPT_HEAD = ['Year', 'Department', 'Total Claims', 'Total Claimed Amount', 'Total Approved Amount', 'Average per Claim', 'Approval Rate (%)', 'Employees'];
+  const EMP_HEAD = ['Year', 'Rank', 'Employee', 'Department', 'Claim Count', 'Total Claimed', 'Total Approved', 'Approval Rate (%)'];
+  const allYears = () => Array.from(new Set(claims.map(yearOf).filter(Boolean))).sort();
+  function statRows(years) {
+    const summary = [], dept = [], emp = [];
+    years.forEach(y => {
+      const st = computeStats(y);
+      const n = s => st.rows.filter(c => statusOf(c) === s).length;
+      summary.push({ 'Year': +y, 'Total Claims': st.rows.length, 'Pending': n('Pending'), 'Approved': n('Approved'), 'Rejected': n('Rejected'), 'Total Claimed Amount': st.claimed, 'Total Approved Amount': st.approved, 'Approval Rate (%)': Math.round(st.rate), 'Number of Departments': st.deptList.length, 'Number of Employees': st.empList.length });
+      st.deptList.forEach(d => dept.push({ 'Year': +y, 'Department': d.name, 'Total Claims': d.count, 'Total Claimed Amount': d.claimed, 'Total Approved Amount': d.approved, 'Average per Claim': d.count ? Math.round(d.claimed / d.count) : 0, 'Approval Rate (%)': pct(d.approved, d.claimed), 'Employees': d.employees.size }));
+      st.empList.forEach((e, i) => emp.push({ 'Year': +y, 'Rank': i + 1, 'Employee': e.name, 'Department': e.department, 'Claim Count': e.count, 'Total Claimed': e.claimed, 'Total Approved': e.approved, 'Approval Rate (%)': pct(e.approved, e.claimed) }));
+    });
+    return { summary, dept, emp };
+  }
+  function appendStatSheets(wb, years, withTotalRow) {
+    const r = statRows(years);
+    if (withTotalRow && r.summary.length > 1) {
+      const t = k => r.summary.reduce((a, s) => a + s[k], 0);
+      const claimed = t('Total Claimed Amount'), approved = t('Total Approved Amount');
+      r.summary.push({ 'Year': 'All years', 'Total Claims': t('Total Claims'), 'Pending': t('Pending'), 'Approved': t('Approved'), 'Rejected': t('Rejected'), 'Total Claimed Amount': claimed, 'Total Approved Amount': approved, 'Approval Rate (%)': pct(approved, claimed), 'Number of Departments': new Set(claims.map(c => c.departemen || 'Unknown')).size, 'Number of Employees': new Set(claims.map(c => (c.namaKaryawan || 'Unknown') + '||' + (c.departemen || 'Unknown'))).size });
+    }
+    XLSX.utils.book_append_sheet(wb, makeSheet(r.summary, SUM_HEAD, ['Total Claimed Amount', 'Total Approved Amount']), 'Summary');
+    XLSX.utils.book_append_sheet(wb, makeSheet(r.dept, DEPT_HEAD, ['Total Claimed Amount', 'Total Approved Amount', 'Average per Claim']), 'Department Statistics');
+    XLSX.utils.book_append_sheet(wb, makeSheet(r.emp, EMP_HEAD, ['Total Claimed', 'Total Approved']), 'Employee Statistics');
+  }
+
+  function exportClaimsList() {
+    runExport(() => {
       const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(deptRows), 'Department Statistics');
-      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(empRows), 'Employee Statistics');
-      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summary), 'Summary');
-      XLSX.writeFile(wb, `Medical_Claims_Statistics_${st.year}_${new Date().toISOString().slice(0, 10)}.xlsx`);
-      toast(`Statistics for ${st.year} exported`);
-    } catch (e) { console.error(e); toast('Export failed: ' + e.message, 'err'); }
-    finally { setTimeout(() => setExportBusy(false), 600); }
+      XLSX.utils.book_append_sheet(wb, claimsSheet(), 'Claims');
+      XLSX.writeFile(wb, `Medical_Claims_List_${today()}.xlsx`);
+      toast(`All ${claims.length} claims exported`);
+    });
+  }
+  function exportStatistics() {
+    runExport(() => {
+      const y = S.statsYear, wb = XLSX.utils.book_new();
+      appendStatSheets(wb, [y], false);
+      XLSX.writeFile(wb, `Medical_Claims_Statistics_${y}_${today()}.xlsx`);
+      toast(`Statistics for ${y} exported`);
+    });
+  }
+  function exportFullReport() {
+    runExport(() => {
+      const years = allYears(), wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, claimsSheet(), 'Claims');
+      appendStatSheets(wb, years, true);
+      XLSX.writeFile(wb, `Medical_Claims_Full_Report_${today()}.xlsx`);
+      toast(`Full report exported: ${claims.length} claims, ${years.length} year${years.length === 1 ? '' : 's'}`);
+    });
   }
 
   /* ---------- Claim form draft ---------- */
@@ -1542,7 +1610,8 @@ window.MC_THEME = {
       document.addEventListener('click', e => { if (!exMenu.contains(e.target) && !exBtn.contains(e.target)) { exMenu.classList.remove('open'); exBtn.setAttribute('aria-expanded', 'false'); } });
       $$('[data-export]').forEach(a => a.addEventListener('click', e => {
         e.preventDefault(); exMenu.classList.remove('open'); exBtn.setAttribute('aria-expanded', 'false');
-        a.dataset.export === 'stats' ? exportStatistics() : exportClaimsList();
+        const kind = a.dataset.export;
+        if (kind === 'stats') exportStatistics(); else if (kind === 'full') exportFullReport(); else exportClaimsList();
       }));
     }
 
