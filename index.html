@@ -221,7 +221,7 @@ select.input{cursor:pointer}
 
 /* ---------- shell ---------- */
 .app{position:relative; z-index:1; max-width:1240px; margin:0 auto; padding:20px 24px 130px}
-.topbar{display:flex; align-items:center; gap:14px; animation:slideDown .7s var(--spring) both}
+.topbar{position:relative; z-index:60; display:flex; align-items:center; gap:14px; animation:slideDown .7s var(--spring) both} /* keeps the Export menu above the page content so its items can be clicked */
 @keyframes slideDown{from{opacity:0; transform:translateY(-20px)}}
 .logo{position:relative; width:54px; height:22px; border-radius:999px; background:linear-gradient(90deg,var(--teal) 50%, var(--rasp) 50%); transform:rotate(-30deg); animation:spinPill 8s linear infinite}
 .logo::after{content:""; position:absolute; left:14%; right:14%; top:16%; height:22%; border-radius:999px; background:rgba(255,255,255,.75)}
@@ -1471,16 +1471,41 @@ window.MC_THEME = {
     if (rows.length) ws['!autofilter'] = { ref: ws['!ref'] };
     return ws;
   }
-  function readyToExport() {
-    if (typeof XLSX === 'undefined') { toast('Excel library did not load. Check your connection and refresh.', 'err'); return false; }
-    if (!gotFirstData) { toast('Claims are still loading. Try again in a moment.', 'info'); return false; }
-    if (!claims.length) { toast('There are no claims to export yet.', 'info'); return false; }
-    return true;
+  // If the Excel library failed to load from the first CDN, try backup CDNs before giving up.
+  const XLSX_CDNS = [
+    'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js',
+    'https://unpkg.com/xlsx@0.18.5/dist/xlsx.full.min.js',
+    'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js'
+  ];
+  function loadScript(src) {
+    return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+  }
+  async function ensureXLSX() {
+    if (typeof window.XLSX !== 'undefined') return true;
+    for (const src of XLSX_CDNS) {
+      try { await loadScript(src); if (typeof window.XLSX !== 'undefined') return true; } catch (e) { console.warn('Excel library failed from', src); }
+    }
+    return false;
+  }
+  // Save the workbook with a plain Blob download (works in all modern browsers).
+  function saveBook(wb, filename) {
+    const data = XLSX.write(wb, { bookType: 'xlsx', type: 'array', compression: true });
+    const blob = new Blob([data], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    if (window.navigator && window.navigator.msSaveOrOpenBlob) { window.navigator.msSaveOrOpenBlob(blob, filename); return; }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename; a.style.display = 'none';
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 4000);
   }
   async function runExport(fn) {
-    if (!readyToExport()) return;
+    if (!gotFirstData) { toast('Claims are still loading. Try again in a moment.', 'info'); return; }
+    if (!claims.length) { toast('There are no claims to export yet.', 'info'); return; }
     setExportBusy(true);
-    try { fn(); }
+    try {
+      if (!(await ensureXLSX())) { toast('Excel library could not load. Check your connection and refresh.', 'err'); return; }
+      fn();
+    }
     catch (e) { console.error(e); toast('Export failed: ' + (e && e.message || e), 'err'); }
     finally { setTimeout(() => setExportBusy(false), 600); }
   }
@@ -1525,7 +1550,7 @@ window.MC_THEME = {
     runExport(() => {
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, claimsSheet(), 'Claims');
-      XLSX.writeFile(wb, `Medical_Claims_List_${today()}.xlsx`);
+      saveBook(wb, `Medical_Claims_List_${today()}.xlsx`);
       toast(`All ${claims.length} claims exported`);
     });
   }
@@ -1533,7 +1558,7 @@ window.MC_THEME = {
     runExport(() => {
       const y = S.statsYear, wb = XLSX.utils.book_new();
       appendStatSheets(wb, [y], false);
-      XLSX.writeFile(wb, `Medical_Claims_Statistics_${y}_${today()}.xlsx`);
+      saveBook(wb, `Medical_Claims_Statistics_${y}_${today()}.xlsx`);
       toast(`Statistics for ${y} exported`);
     });
   }
@@ -1542,7 +1567,7 @@ window.MC_THEME = {
       const years = allYears(), wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, claimsSheet(), 'Claims');
       appendStatSheets(wb, years, true);
-      XLSX.writeFile(wb, `Medical_Claims_Full_Report_${today()}.xlsx`);
+      saveBook(wb, `Medical_Claims_Full_Report_${today()}.xlsx`);
       toast(`Full report exported: ${claims.length} claims, ${years.length} year${years.length === 1 ? '' : 's'}`);
     });
   }
